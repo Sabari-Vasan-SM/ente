@@ -13,6 +13,7 @@ import {
 } from "./constants";
 
 let _ffmpeg: Promise<FFmpeg> | undefined;
+const terminatedInstances = new WeakSet<FFmpeg>();
 
 // Interleaved ffmpeg.wasm calls can corrupt its memory.
 const _ffmpegTaskQueue = new PromiseQueue<Uint8Array<ArrayBuffer> | number>();
@@ -22,6 +23,7 @@ const ffmpegLazy = (): Promise<FFmpeg> => (_ffmpeg ??= createFFmpeg());
 const createFFmpeg = () => {
     const ffmpeg = new FFmpeg();
     const failed = (error: unknown): never => {
+        terminatedInstances.add(ffmpeg);
         ffmpeg.terminate();
         if (_ffmpeg === loading) _ffmpeg = undefined;
         throw error;
@@ -41,18 +43,36 @@ const createFFmpeg = () => {
     return loading;
 };
 
+const runWithFreshRetry = async <T>(
+    fn: (ffmpeg: FFmpeg) => Promise<T>,
+): Promise<T> => {
+    const ffmpeg = await ffmpegLazy();
+    try {
+        return await fn(ffmpeg);
+    } catch (e) {
+        if (!terminatedInstances.has(ffmpeg)) throw e;
+        log.warn(
+            "FFmpeg WASM instance terminated during execution; retrying with fresh instance",
+            e,
+        );
+        return await fn(await ffmpegLazy());
+    }
+};
+
 export const ffmpegExecWeb = async (
     command: FFmpegCommand,
     blob: Blob,
     outputFileExtension: string,
 ): Promise<Uint8Array<ArrayBuffer>> =>
     _ffmpegTaskQueue.add(async () =>
-        ffmpegExec(await ffmpegLazy(), command, outputFileExtension, blob),
+        runWithFreshRetry((ffmpeg) =>
+            ffmpegExec(ffmpeg, command, outputFileExtension, blob),
+        ),
     ) as Promise<Uint8Array<ArrayBuffer>>;
 
 export const determineVideoDurationWeb = async (blob: Blob): Promise<number> =>
     _ffmpegTaskQueue.add(async () =>
-        ffprobeExecVideoDuration(await ffmpegLazy(), blob),
+        runWithFreshRetry((ffmpeg) => ffprobeExecVideoDuration(ffmpeg, blob)),
     ) as Promise<number>;
 
 const ffmpegExec = async (
@@ -102,12 +122,14 @@ const ffmpegExec = async (
             log.debug(() => `[wasm] ffmpeg ${cmd.join(" ")} (${ms} ms)`);
             return ensureArrayBufferBacked(result);
         } finally {
-            try {
-                await ffmpeg.deleteFile(outputPath);
-            } catch (e) {
-                // A failed command may not create the output file.
-                if (status === 0) {
-                    log.error(`Failed to remove output ${outputPath}`, e);
+            if (!terminatedInstances.has(ffmpeg)) {
+                try {
+                    await ffmpeg.deleteFile(outputPath);
+                } catch (e) {
+                    // A failed command may not create the output file.
+                    if (status === 0) {
+                        log.error(`Failed to remove output ${outputPath}`, e);
+                    }
                 }
             }
         }
@@ -131,15 +153,17 @@ const withInputMount = async <T>(
 
         return await f(inputPath);
     } finally {
-        try {
-            await ffmpeg.unmount(mountDir);
-        } catch (e) {
-            log.error(`Failed to remove mount ${mountDir}`, e);
-        }
-        try {
-            await ffmpeg.deleteDir(mountDir);
-        } catch (e) {
-            log.error(`Failed to delete mount directory ${mountDir}`, e);
+        if (!terminatedInstances.has(ffmpeg)) {
+            try {
+                await ffmpeg.unmount(mountDir);
+            } catch (e) {
+                log.error(`Failed to remove mount ${mountDir}`, e);
+            }
+            try {
+                await ffmpeg.deleteDir(mountDir);
+            } catch (e) {
+                log.error(`Failed to delete mount directory ${mountDir}`, e);
+            }
         }
     }
 };
@@ -192,6 +216,7 @@ const isHDRVideo = async (ffmpeg: FFmpeg, inputFilePath: string) => {
                 return false;
         }
     } catch (e) {
+        if (terminatedInstances.has(ffmpeg)) throw e;
         log.warn("Could not detect HDR status", e);
         if (jsonString) log.debug(() => ["ffprobe-output", jsonString]);
         return false;
@@ -219,13 +244,15 @@ const ffprobeOutput = async (
 
         return result;
     } finally {
-        try {
-            await ffmpeg.deleteFile(outputPath);
-        } catch (e) {
-            // Output file might not even exist if the command did not succeed,
-            // so only log on success.
-            if (status === 0) {
-                log.error(`Failed to remove output ${outputPath}`, e);
+        if (!terminatedInstances.has(ffmpeg)) {
+            try {
+                await ffmpeg.deleteFile(outputPath);
+            } catch (e) {
+                // Output file might not even exist if the command did not succeed,
+                // so only log on success.
+                if (status === 0) {
+                    log.error(`Failed to remove output ${outputPath}`, e);
+                }
             }
         }
     }
