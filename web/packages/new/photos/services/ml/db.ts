@@ -212,10 +212,30 @@ export const savedFaceClusters = async () => {
     return db.getAll("face-cluster");
 };
 
+const areFaceClustersEqual = (a: FaceCluster, b: FaceCluster) =>
+    a.faces.length === b.faces.length &&
+    a.faces.every((faceID, i) => faceID === b.faces[i]);
+
 export const saveFaceClusters = async (clusters: FaceCluster[]) => {
     const db = await mlDB();
+    const existing = await db.getAll("face-cluster");
+    const existingByID = new Map(existing.map((c) => [c.id, c]));
+    const nextIDs = new Set(clusters.map((c) => c.id));
+
+    const toDelete = existing
+        .filter((c) => !nextIDs.has(c.id))
+        .map((c) => c.id);
+    const toPut = clusters.filter((c) => {
+        const prev = existingByID.get(c.id);
+        return !prev || !areFaceClustersEqual(prev, c);
+    });
+
+    if (toDelete.length === 0 && toPut.length === 0) return;
+
     const tx = db.transaction("face-cluster", "readwrite");
-    await tx.store.clear();
-    await Promise.all(clusters.map((cluster) => tx.store.put(cluster)));
-    return tx.done;
+    await Promise.all([
+        ...toDelete.map((id) => tx.store.delete(id)),
+        ...toPut.map((cluster) => tx.store.put(cluster)),
+        tx.done,
+    ]);
 };
